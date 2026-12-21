@@ -1,0 +1,61 @@
+name: PostgreSQL migration tests
+on:
+  push:
+    branches: [verify/precision-loss]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        pg: [14, 15, 16, 17]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.25.x'
+          cache: false
+      - name: Start with PostgreSQL binaries available to the project test harness
+        run: |
+          if ! test -x /usr/lib/postgresql/${{ matrix.pg }}/bin/initdb; then
+            sudo install -d /usr/share/postgresql-common/pgdg
+            curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc | sudo tee /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc >/dev/null
+            . /etc/os-release
+            echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $VERSION_CODENAME-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list
+            sudo apt-get update -qq
+            sudo apt-get install -y postgresql-${{ matrix.pg }} postgresql-client-${{ matrix.pg }}
+          fi
+          echo "/usr/lib/postgresql/${{ matrix.pg }}/bin" >> "$GITHUB_PATH"
+      - name: Show value changes and establish the old hazard set
+        run: |
+          postgres --version
+          initdb -D "$RUNNER_TEMP/demo" -A trust --no-locale >/dev/null
+          pg_ctl -D "$RUNNER_TEMP/demo" -o "-c listen_addresses='' -k $RUNNER_TEMP" -w start
+          psql -X -h "$RUNNER_TEMP" -d postgres -v ON_ERROR_STOP=1 <<'SQL'
+          SELECT 12.75::numeric(10,2)::numeric(10,0), timestamp '2026-01-05 10:00:00.987654'::timestamp(0), 0.123456789012345::double precision::real, 'abcdef'::text::varchar(5);
+          SQL
+          pg_ctl -D "$RUNNER_TEMP/demo" -w stop
+          git show 8be6da0a5fc7037a1aafbbdf87e5a70421092111:pkg/diff/sql_generator.go > pkg/diff/sql_generator.go
+          if go test -count=1 -run '^TestColumnTestCases$/^Reduce_numeric_scale$' ./internal/migration_acceptance_tests > /tmp/baseline 2>&1; then
+            cat /tmp/baseline
+            exit 1
+          fi
+          tail -60 /tmp/baseline
+          grep -F 'DELETES_DATA' /tmp/baseline
+          git checkout HEAD -- pkg/diff/sql_generator.go
+      - name: Verify focused and full suite
+        run: |
+          go test -v -count=1 -run '^TestCanLosePrecision$' ./pkg/diff
+          go test -v -count=1 -run '^TestColumnTestCases$/^Reduce_numeric_scale$' ./internal/migration_acceptance_tests
+          go test -race -count=1 -timeout=30m ./...
+      - name: Check formatting
+        if: always()
+        run: |
+          gofmt -d pkg/diff/sql_generator.go pkg/diff/sql_generator_test.go internal/migration_acceptance_tests/column_cases_test.go
+          test -z "$(gofmt -l pkg/diff/sql_generator.go pkg/diff/sql_generator_test.go internal/migration_acceptance_tests/column_cases_test.go)"
